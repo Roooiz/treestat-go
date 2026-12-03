@@ -3,11 +3,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 type ExtInfo struct {
@@ -15,67 +17,87 @@ type ExtInfo struct {
 	Size  int64
 }
 
-type TreePrinter struct {
-	showSizes    bool
-	showExtStats bool
-	ignoreSet    map[string]struct{}
-
-	extStats map[string]*ExtInfo
-
-	totalDirs  int
-	totalFiles int
+type Config struct {
+	ShowSizes      bool
+	ShowExtStats   bool
+	MaxDepth       int
+	IgnorePatterns []string
 }
 
-func NewTreePrinter(showSizes, showExtStats bool, ignoreList []string) *TreePrinter {
-	ignoreSet := make(map[string]struct{}, len(ignoreList))
-	for _, ign := range ignoreList {
-		ignoreSet[ign] = struct{}{}
+type TreePrinter struct {
+	cfg    Config
+	out    io.Writer
+	errOut io.Writer
+
+	extStats     map[string]*ExtInfo
+	allFilesSize int64
+	totalDirs    int
+	totalFiles   int
+}
+
+func NewTreePrinter(cfg Config, out, errOut io.Writer) *TreePrinter {
+	if out == nil {
+		out = io.Discard
 	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
+	patterns := make([]string, 0, len(cfg.IgnorePatterns))
+	for _, ign := range cfg.IgnorePatterns {
+		trimmed := strings.TrimSpace(ign)
+		if trimmed != "" {
+			patterns = append(patterns, trimmed)
+		}
+	}
+
+	cleanedCfg := cfg
+	cleanedCfg.IgnorePatterns = patterns
+
 	return &TreePrinter{
-		showSizes:    showSizes,
-		showExtStats: showExtStats,
-		ignoreSet:    ignoreSet,
-		extStats:     make(map[string]*ExtInfo),
+		cfg:      cleanedCfg,
+		out:      out,
+		errOut:   errOut,
+		extStats: make(map[string]*ExtInfo),
 	}
 }
 
 func (tp *TreePrinter) isIgnored(name string) bool {
-	_, ok := tp.ignoreSet[name]
-	return ok
-}
-
-// Возвращает размер директории (рекурсивно)
-func dirSize(path string) (int64, error) {
-	var size int64
-	err := filepath.WalkDir(path, func(_ string, d fs.DirEntry, err error) error {
+	for _, pattern := range tp.cfg.IgnorePatterns {
+		matched, err := filepath.Match(pattern, name)
 		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			info, err := d.Info()
-			if err != nil {
-				return err
+			if pattern == name {
+				return true
 			}
-			size += info.Size()
+			continue
 		}
-		return nil
-	})
-	return size, err
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
-func (tp *TreePrinter) printTree(root string) error {
-	fmt.Println("./")
-	return tp.walk(root, "", true)
+func (tp *TreePrinter) recordExtStat(name string, size int64) {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == "" {
+		return
+	}
+	stat, ok := tp.extStats[ext]
+	if !ok {
+		stat = &ExtInfo{}
+		tp.extStats[ext] = stat
+	}
+	stat.Count++
+	stat.Size += size
 }
 
-// Рекурсивный обход и вывод дерева
-func (tp *TreePrinter) walk(path, prefix string, isRoot bool) error {
+func (tp *TreePrinter) readFilteredEntries(path string) ([]fs.DirEntry, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Фильтрация игнорируемых
 	filtered := make([]fs.DirEntry, 0, len(entries))
 	for _, e := range entries {
 		if tp.isIgnored(e.Name()) {
@@ -84,14 +106,60 @@ func (tp *TreePrinter) walk(path, prefix string, isRoot bool) error {
 		filtered = append(filtered, e)
 	}
 
-	// Сортировка по имени
 	sort.Slice(filtered, func(i, j int) bool {
 		return filtered[i].Name() < filtered[j].Name()
 	})
+	return filtered, nil
+}
 
-	for i, entry := range filtered {
-		isLast := i == len(filtered)-1
+func (tp *TreePrinter) subtreeSize(path string) int64 {
+	entries, err := tp.readFilteredEntries(path)
+	if err != nil {
+		fmt.Fprintf(tp.errOut, "предупреждение: не удалось прочитать %s: %v\n", path, err)
+		return 0
+	}
 
+	var total int64
+	for _, entry := range entries {
+		fullPath := filepath.Join(path, entry.Name())
+		if entry.IsDir() {
+			total += tp.subtreeSize(fullPath)
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			fmt.Fprintf(tp.errOut, "предупреждение: не удалось получить размер %s: %v\n", fullPath, err)
+			continue
+		}
+		total += info.Size()
+	}
+	return total
+}
+
+func (tp *TreePrinter) Print(root string) error {
+	if _, err := fmt.Fprintln(tp.out, root); err != nil {
+		return err
+	}
+	if err := tp.walk(root, "", 1); err != nil {
+		return err
+	}
+	tp.printSummary()
+	return nil
+}
+
+func (tp *TreePrinter) walk(path, prefix string, depth int) error {
+	if tp.cfg.MaxDepth > 0 && depth > tp.cfg.MaxDepth {
+		return nil
+	}
+
+	entries, err := tp.readFilteredEntries(path)
+	if err != nil {
+		fmt.Fprintf(tp.errOut, "предупреждение: не удалось прочитать %s: %v\n", path, err)
+		return nil
+	}
+
+	for i, entry := range entries {
+		isLast := i == len(entries)-1
 		connector := "├── "
 		nextPrefix := prefix + "│   "
 		if isLast {
@@ -100,63 +168,79 @@ func (tp *TreePrinter) walk(path, prefix string, isRoot bool) error {
 		}
 
 		name := entry.Name()
-		displayName := name
-
 		fullPath := filepath.Join(path, name)
-
-		var sizeStr string
-		if tp.showSizes {
-			var size int64
-			if entry.IsDir() {
-				size, err = dirSize(fullPath)
-				if err != nil {
-					return err
-				}
-			} else {
-				info, err := entry.Info()
-				if err != nil {
-					return err
-				}
-				size = info.Size()
-			}
-			sizeStr = fmt.Sprintf(" (%s)", formatSize(size))
-		}
-
-		fmt.Printf("%s%s%s%s\n", prefix, connector, displayName, sizeStr)
 
 		if entry.IsDir() {
 			tp.totalDirs++
-			err := tp.walk(fullPath, nextPrefix, false)
-			if err != nil {
+			sizeStr := ""
+			if tp.cfg.ShowSizes {
+				sizeStr = fmt.Sprintf(" (%s)", formatSize(tp.subtreeSize(fullPath)))
+			}
+			if _, err := fmt.Fprintf(tp.out, "%s%s%s%s\n", prefix, connector, name, sizeStr); err != nil {
 				return err
 			}
-		} else {
-			tp.totalFiles++
-
-			if tp.showExtStats {
-				ext := strings.ToLower(filepath.Ext(name))
-				if ext != "" {
-					info, ok := tp.extStats[ext]
-					if !ok {
-						info = &ExtInfo{}
-						tp.extStats[ext] = info
-					}
-					info.Count++
-					info.Size += getFileSize(fullPath)
-				}
+			if err := tp.walk(fullPath, nextPrefix, depth+1); err != nil {
+				return err
 			}
+			continue
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			fmt.Fprintf(tp.errOut, "предупреждение: не удалось получить метаданные %s: %v\n", fullPath, err)
+			continue
+		}
+
+		fileBytes := info.Size()
+		tp.totalFiles++
+		tp.allFilesSize += fileBytes
+
+		if tp.cfg.ShowExtStats {
+			tp.recordExtStat(name, fileBytes)
+		}
+
+		sizeStr := ""
+		if tp.cfg.ShowSizes {
+			sizeStr = fmt.Sprintf(" (%s)", formatSize(fileBytes))
+		}
+		if _, err := fmt.Fprintf(tp.out, "%s%s%s%s\n", prefix, connector, name, sizeStr); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-func getFileSize(path string) int64 {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
+func (tp *TreePrinter) printSummary() {
+	if tp.cfg.ShowExtStats {
+		fmt.Fprintln(tp.out, "\nextension            count             size")
+
+		type extStat struct {
+			Ext   string
+			Count int
+			Size  int64
+		}
+		stats := make([]extStat, 0, len(tp.extStats))
+		for ext, st := range tp.extStats {
+			stats = append(stats, extStat{Ext: ext, Count: st.Count, Size: st.Size})
+		}
+		sort.Slice(stats, func(i, j int) bool {
+			if stats[i].Count == stats[j].Count {
+				return stats[i].Ext < stats[j].Ext
+			}
+			return stats[i].Count > stats[j].Count
+		})
+
+		for _, s := range stats {
+			fmt.Fprintf(tp.out, "%-20s %2d files %12s\n", s.Ext, s.Count, formatSize(s.Size))
+		}
 	}
-	return info.Size()
+
+	fmt.Fprintf(tp.out, "\n%d directories, %d files", tp.totalDirs, tp.totalFiles)
+	if tp.cfg.ShowExtStats {
+		fmt.Fprintf(tp.out, ", %s", formatSize(tp.allFilesSize))
+	}
+	fmt.Fprintln(tp.out)
 }
 
 func formatSize(size int64) string {
@@ -178,74 +262,111 @@ func formatSize(size int64) string {
 	}
 }
 
-func main() {
-	showSizes := flag.Bool("h", false, "Показывать размеры файлов и директорий")
-	showExtStats := flag.Bool("e", false, "Показывать статистику по расширениям")
-	ignoreStr := flag.String("i", "", "Игнорировать указанные файлы/папки (через запятую, без пробелов)")
+// expandShortFlags разворачивает связки коротких флагов вроде "-he" в "-h", "-e"
+// и корректно обрабатывает флаги со значением ("L", "i").
+func expandShortFlags(args []string, boolFlags, valueFlags map[rune]bool) []string {
+	var out []string
+	afterDoubleDash := false
 
-	flag.Parse()
+	for _, arg := range args {
+		if afterDoubleDash {
+			out = append(out, arg)
+			continue
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			out = append(out, arg)
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 2 {
+			out = append(out, arg)
+			continue
+		}
 
-	ignoreList := []string{}
+		body := arg[1:]
+		// Не трогаем отрицательные числа вида "-10"
+		if unicode.IsDigit(rune(body[0])) {
+			out = append(out, arg)
+			continue
+		}
+
+		runes := []rune(body)
+		for i, ch := range runes {
+			switch {
+			case boolFlags[ch]:
+				out = append(out, "-"+string(ch))
+			case valueFlags[ch]:
+				out = append(out, "-"+string(ch))
+				if i+1 < len(runes) {
+					out = append(out, string(runes[i+1:]))
+				}
+				goto nextArg
+			default:
+				// Неизвестный символ — передаём остаток как есть, чтобы flag вывел понятную ошибку
+				out = append(out, "-"+string(runes[i:]))
+				goto nextArg
+			}
+		}
+	nextArg:
+	}
+
+	return out
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	fsFlag := flag.NewFlagSet("treestat", flag.ContinueOnError)
+	fsFlag.SetOutput(stderr)
+
+	showSizes := fsFlag.Bool("h", false, "Показывать размеры файлов и директорий")
+	showExtStats := fsFlag.Bool("e", false, "Показывать статистику по расширениям")
+	maxDepth := fsFlag.Int("L", 0, "Максимальная глубина отображения дерева (0 — без ограничения)")
+	ignoreStr := fsFlag.String("i", "", "Игнорировать указанные файлы/папки или glob-шаблоны (через запятую)")
+
+	normalizedArgs := expandShortFlags(
+		args,
+		map[rune]bool{'h': true, 'e': true},
+		map[rune]bool{'L': true, 'i': true},
+	)
+
+	if err := fsFlag.Parse(normalizedArgs); err != nil {
+		return 2
+	}
+
+	var ignoreList []string
 	if *ignoreStr != "" {
 		ignoreList = strings.Split(*ignoreStr, ",")
 	}
 
-	dir := "."
-	args := flag.Args()
-	if len(args) > 0 {
-		dir = args[0]
+	targetDir := "."
+	if rest := fsFlag.Args(); len(rest) > 0 {
+		targetDir = rest[0]
 	}
 
-	info, err := os.Stat(dir)
+	info, err := os.Stat(targetDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Ошибка: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Ошибка: %v\n", err)
+		return 1
 	}
 	if !info.IsDir() {
-		fmt.Fprintf(os.Stderr, "Ошибка: %s не является директорией\n", dir)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Ошибка: %s не является директорией\n", targetDir)
+		return 1
 	}
 
-	tp := NewTreePrinter(*showSizes, *showExtStats, ignoreList)
+	tp := NewTreePrinter(Config{
+		ShowSizes:      *showSizes,
+		ShowExtStats:   *showExtStats,
+		MaxDepth:       *maxDepth,
+		IgnorePatterns: ignoreList,
+	}, stdout, stderr)
 
-	err = tp.printTree(dir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Ошибка при обходе: %v\n", err)
-		os.Exit(1)
+	if err := tp.Print(targetDir); err != nil {
+		fmt.Fprintf(stderr, "Ошибка при выводе дерева: %v\n", err)
+		return 1
 	}
 
-	if *showExtStats {
-		fmt.Println("\nextension            count             size")
+	return 0
+}
 
-		type extStat struct {
-			Ext   string
-			Count int
-			Size  int64
-		}
-		var stats []extStat
-		for ext, info := range tp.extStats {
-			stats = append(stats, extStat{ext, info.Count, info.Size})
-		}
-		sort.Slice(stats, func(i, j int) bool {
-			if stats[i].Count == stats[j].Count {
-				return stats[i].Ext < stats[j].Ext
-			}
-			return stats[i].Count > stats[j].Count
-		})
-
-		for _, s := range stats {
-			fmt.Printf("%-20s %2d files %12s\n", s.Ext, s.Count, formatSize(s.Size))
-		}
-	}
-
-	var totalSize int64
-	for _, info := range tp.extStats {
-		totalSize += info.Size
-	}
-
-	fmt.Printf("\n%d directories, %d files", tp.totalDirs, tp.totalFiles)
-	if *showExtStats {
-		fmt.Printf(", %s", formatSize(totalSize))
-	}
-	fmt.Println()
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
